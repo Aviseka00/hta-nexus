@@ -1,0 +1,16 @@
+create table public.hta_admins (user_id uuid primary key references auth.users(id) on delete cascade);
+alter table public.hta_admins enable row level security;
+revoke all on public.hta_admins from anon, authenticated;
+create function public.hta_is_admin() returns boolean language sql stable security definer set search_path = '' as $$ select exists(select 1 from public.hta_admins where user_id = auth.uid()) $$;
+revoke all on function public.hta_is_admin() from public;
+grant execute on function public.hta_is_admin() to authenticated;
+create table public.hta_activity (id bigint generated always as identity primary key, user_id uuid not null default auth.uid() references auth.users(id) on delete cascade, event text not null check(event in ('session_open','assessment_run','pubmed_search','snapshot_save','export')), created_at timestamptz not null default now());
+alter table public.hta_activity enable row level security;
+revoke all on public.hta_activity from anon, authenticated;
+create index on public.hta_activity(created_at);
+create function public.hta_log_event(p_event text) returns void language plpgsql security definer set search_path = '' as $$ begin if auth.uid() is null then raise exception 'Authentication required'; end if; if p_event not in ('session_open','assessment_run','pubmed_search','snapshot_save','export') then raise exception 'Invalid event'; end if; perform pg_advisory_xact_lock(hashtext(auth.uid()::text)); if (select count(*) from public.hta_activity where user_id=auth.uid() and created_at > now()-interval '1 minute') < 30 then insert into public.hta_activity(user_id,event) values(auth.uid(),p_event); end if; end $$;
+revoke all on function public.hta_log_event(text) from public;
+grant execute on function public.hta_log_event(text) to authenticated;
+create function public.hta_admin_report() returns jsonb language plpgsql security definer set search_path = '' as $$ begin if not public.hta_is_admin() then raise exception 'Administrator required'; end if; return jsonb_build_object('users',(select count(*) from auth.users),'active_7d',(select count(distinct user_id) from public.hta_activity where created_at>now()-interval '7 days'),'projects',(select count(*) from public.hta_projects),'events_30d',(select coalesce(jsonb_object_agg(event,n),'{}'::jsonb) from (select event,count(*) n from public.hta_activity where created_at>now()-interval '30 days' group by event) s),'recent_users',(select coalesce(jsonb_agg(to_jsonb(u)),'[]'::jsonb) from (select id,email,created_at,last_sign_in_at from auth.users order by last_sign_in_at desc nulls last limit 100) u)); end $$;
+revoke all on function public.hta_admin_report() from public;
+grant execute on function public.hta_admin_report() to authenticated;
